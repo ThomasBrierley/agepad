@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+
+# Copyright 2026 Thomas Brierley
+# SPDX-License-Identifier: MIT
+
+set -e -o pipefail -o errtrace
+
+# = Sanity ====================================================================
+
+cd $(dirname $BASH_SOURCE)
+
+if [[ -z $(command -v age) ]]; then
+	>&2 echo '"age" command not found, please install it'
+	exit 1
+fi
+
+if [[ -z $(command -v git) ]]; then
+	>&2 echo '"git" command not found, please install it'
+	exit 1
+fi
+
+rollback="
+	>&2 echo 'Rolling back to previous commit...'
+	git reset --soft '$(git rev-parse HEAD)'
+	git reset -q .agepad/
+	git clean -f .agepad/
+	exit 1
+"
+trap "$rollback" ERR SIGINT SIGHUP SIGTERM
+
+# = Plumbing ==================================================================
+
+load_access_key () {
+	local u_name=$1
+	local file=.agepad/$u_name.access.key
+	age --decrypt < $file
+}
+save_access_key () {
+	local u_name=$1 a_key=$2
+	local file=.agepad/$u_name.access.key
+	age --encrypt -p -a > $file <<< $a_key
+	echo
+	git add $file
+	git commit -o $file -m "agepad register - $u_name"
+	git rev-parse @{u} &> /dev/null && git push
+}
+
+load_master_key () {
+	local u_name=$1 a_key=$2
+	local file=.agepad/$u_name.master.key
+	age --decrypt -i <(printf $a_key) < $file
+}
+save_master_key () {
+	local u_name=$1 a_pub=$2 m_key=$(login)
+	local file=.agepad/$u_name.master.key
+	age --encrypt -R <(printf $a_pub) -a > $file <<< $m_key
+	echo
+	git add $file
+	git commit -o $file -m "agepad authorize - $u_name"
+	git rev-parse @{u} &> /dev/null && git push
+}
+
+load_secret_key () {
+	local s_name=$1 m_key=$(login)
+	local file=.agepad/$s_name.secret.key
+	age --decrypt -i <(printf $m_key) < $file
+}
+save_secret_key () {
+	local s_name=$1 s_key=$2 m_key=$(login)
+	local file=.agepad/$s_name.secret.key
+	age --encrypt -i <(printf $m_key) -a > $file <<< $s_key
+	echo
+	git add $file
+	git commit -o $file -m "agepad add - $s_name"
+	git rev-parse @{u} &> /dev/null && git push
+}
+
+remove_key () {
+	local k_name=$1
+	local file=.agepad/$k_name.*.key
+	echo
+	git rm $file
+	git commit -o $file -m "agepad remove - $k_name"
+	git rev-parse @{u} &> /dev/null && git push
+}
+
+login () {
+	if [[ -z $(find .agepad -name '*.master.key') ]]; then
+		m_key=$(age-keygen 2> /dev/null | tail -1)
+	fi
+	while [[ -z $m_key ]]; do
+		local u_name && read -e -p 'Login: ' u_name
+		printf '\e[F\e[K' >> /dev/tty
+		local a_key=$(load_access_key $u_name)
+		[[ $a_key ]] || continue
+		local m_key=$(load_master_key $u_name $a_key)
+		[[ $m_key ]] || continue
+	done
+	printf $m_key
+}
+
+mkdir -p .agepad
+
+# = User Porcelain ============================================================
+
+if [[ "$1" == 'register' ]]; then
+	read -e -p 'Enter user name: ' -i "$2" u_name
+	if [[ ! "$u_name" =~ ^[a-z0-9_-]+$ ]]; then
+		>&2 echo 'Names are restricted to [a-z0-9_-]'
+		exit 1
+	fi
+	if [[ -f .agepad/$u_name.access.key ]]; then
+		>&2 echo 'Name has already been registered'
+		exit 1
+	fi
+	u_key=$(age-keygen | tail -1)
+	save_access_key $u_name $u_key
+	>&2 echo -e "\n\tUser Registered - Send key to admin for authorization\n"
+	[[ -n $(find .agepad -name '*.master.key') ]] && exit
+fi
+
+if [[ "$1" == 'register' && -z $(find .agepad -name '*.master.key') ]]; then
+	u_pub=$(age-keygen -y <<< $u_key)
+	set 'authorize' $u_name $u_pub
+fi
+
+if [[ "$1" == 'authorize' ]]; then
+	read -e -p 'Enter user name: ' -i "$2" u_name
+	if [[ ! "$u_name" =~ ^[a-z0-9_-]+$ ]]; then
+		>&2 echo 'Names are restricted to [a-z0-9_-]'
+		exit 1
+	fi
+	if [[ -f .agepad/$u_name.master.key ]]; then
+		>&2 echo 'Name has already been authorized'
+		exit 1
+	fi
+	read -e -p 'Enter public key: ' -i "$3" u_pub
+	save_master_key $u_name $u_pub
+	>&2 echo -e "\n\tUser Authorized - Master key encrypted with public key\n"
+	exit
+fi
+
+if [[ ! "$1" =~ ^(man|-h)$ && -z $(find .agepad -name '*.master.key') ]]; then
+	>&2 echo 'No master keys found. Try ./agepad register'
+	exit 1
+fi
+
+# = Secret Porcelain ==========================================================
+
+if [[ "$1" == 'add' ]]; then
+	read -e -p 'Enter secret name: ' -i "$2" s_name
+	if [[ ! "$s_name" =~ ^[a-z0-9_-]+$ ]]; then
+		>&2 echo 'Names are restricted to [a-z0-9_-]'
+		exit 1
+	fi
+	if [[ -f .agepad/$s_name.secret.key ]]; then
+		>&2 echo 'Name has already been added'
+		exit 1
+	fi
+	read -e -p 'Enter secret key: ' -i "$3" s_key
+	save_secret_key $s_name "$s_key"
+	>&2 echo -e "\n\tSecret Added - To retrieve run ./agepad show $s_name\n"
+	exit
+fi
+
+if [[ "$1" == 'remove' ]]; then
+	read -e -p 'Enter secret name: ' -i "$2" s_name
+	if [[ ! "$s_name" =~ ^[a-z0-9_-]+$ ]]; then
+		>&2 echo 'Names are restricted to [a-z0-9_-]'
+		exit 1
+	fi
+	if [[ ! -f .agepad/$s_name.secret.key ]]; then
+		>&2 echo 'Secret does not exist'
+		exit 1
+	fi
+	read -e -p "Remove $s_name, are you sure? [y/n] " yes
+	[[ ! "$yes" =~ ^y ]] && exit 0
+	remove_key $s_name
+	>&2 echo -e "\n\tSecret Removed - Note it still exists in git history\n"
+	exit
+fi
+
+if [[ "$1" == 'show' ]]; then
+	s_name=$(basename -s '.secret.key' "$2")
+	if [[ ! -f .agepad/$s_name.secret.key ]]; then
+		>&2 echo 'Secret does not exist'
+		exit 1
+	fi
+	s_key=$(load_secret_key $s_name)
+	echo "$s_key"
+	exit
+fi
+
+if [[ "$1" == 'copy' ]]; then
+	s_name=$(basename -s '.secret.key' "$2")
+	if [[ ! -f .agepad/$s_name.secret.key ]]; then
+		>&2 echo 'Secret does not exist'
+		exit 1
+	fi
+	s_key=$(load_secret_key $s_name)
+	wl-copy "$s_key"
+	exit
+fi
+
+# = Manual ====================================================================
+
+if [[ "$1" =~ ^(man|-h)$ ]]; then
+	man <(echo "
+.TH AGEPAD 1 \"January 2026\" \"AGEPAD 1.0.0\"
+
+.SH NAME
+\fBagepad\fR - age encrypted, survivable shared secrets
+
+.SH SYNOPSIS
+\fBagepad\fR <command> [\fINAME\fR] [\fIVALUE\fR]
+
+.SH DESCRIPTION
+
+\fBagepad\fR encrypts and decrypts secrets to and from any git repo using
+\fBage(1)\fR file encryption. This thin layer on top of age allows multiple
+users with different passphrases to manage the same set of shared secrets.
+
+It's a fully self-contained secret store, depending only on material stored in
+the repo. No separate private keys, no external services. Each user only needs
+their brain and a copy of the repo to retrieve a secret.
+
+This was made for backup and distribution of infrastructure secrets among small
+groups of trusted users, who prioritise secret survivability, operational
+simplicity and independence over advanced KMS features... In other words, I'm
+paranoid about losing encryption keys. The primary concerns this tool addresses
+are secret loss due to external points of failure, and secret exposure due to
+file based credential harvesting attacks.
+
+.SH COMMANDS
+
+.TP
+\fBregister\fR [\fINAME\fR]
+New users run this command to add themselves to a repo. It creates a passphrase
+encrypted user access key. This alone does not grant access, but prints a
+\fIRECIPIENT\fR key for requesting authorization.
+
+.TP
+\fBauthorize\fR [\fINAME\fR] [\fIRECIPIENT\fR]
+Existing users run this command to authorize a new registered user. It creates
+an encrypted copy of the master key with the provided \fIRECIPIENT\fR key,
+granting full access to all existing and future secrets.
+
+.TP
+\fBadd\fR [\fINAME\fR]
+Add a secret to the repo. (requests interactive login).
+
+.TP
+\fBremove\fR [\fINAME\fR]
+Remove a secret from the repo. (requests interactive login).
+
+.TP
+\fBshow\fR [\fINAME\fR]
+Print a secret to stdout. (requests interactive login).
+.IP
+For convenience \fINAME\fR can also be a file path to gain shell autocompletion
+e.g. \fB./agepad show .agepad/foo.secret.key\fR
+
+.TP
+\fBcopy\fR [\fINAME\fR]
+Copy a secret to clipboard. (requests interactive login).
+.IP
+For convenience \fINAME\fR can also be a file path to gain shell autocompletion
+e.g. \fB./agepad copy .agepad/foo.secret.key\fR
+
+.SH EXAMPLES
+
+agepad can be added to any git repo. It will only modify and commit content
+under \fB.agepad/\fR relative to the script location.
+
+Copy and commit the agepad script to a repo, then run the register command to
+initialise the store with the first user. This first user will be automatically
+authorized with a newly generated master key:
+
+	\fB./agepad register\fR
+
+Secrets can then be added:
+
+	\fB./agepad add foo\fR
+
+And retrieved:
+
+	\fB./agepad show foo\fR
+
+Additional users can be added in a two step process. The new user clones the
+repo and runs the register command:
+
+	\fB./agepad register\fR
+
+This prints a \fIRECIPIENT\fR key to be sent to an existing user, who enters it
+when running the authorize command:
+
+	\fB./agepad authorize\fR
+
+All write commands i.e. register, authorize and add, automatically commit and
+push changes if an upstream branch is detected, and automatically rollback in
+case there is a conflict when pushing.
+
+.SH PASSPHRASE SECURITY
+
+TL;DR use reasonably strong passphrases - brute-force resistance is only useful
+for passphrases that cannot be guessed.
+
+Unlike many git based password managers, agepad stores user access keys along
+side secrets in order to achieve maximum 'survivability'. One disadvantage of
+this approach is that brute force resistance depends on the strength of each
+user's passphrase and the PBKDF used to encrypt the access keys.
+
+agepad uses \fBage(1)\fR for all encryption which employs the Scrypt PBKDF for
+passphrase encryption. Scrypt is a modern KDF that is considered one of the most
+resistant to GPU and ASIC brute forcing - however this does not protect against
+weak passphrases that are guessable via dictionary attacks. To benefit from
+Scrypt, passphrases must be strong enough to actually require brute forcing.
+
+Arguably this is no weaker in practice, compared to separately storing access
+keys in home directories, given the rise of file based credential harvesting
+attacks that effectively remove this separation. And significantly stronger than
+solutions that do not encrypt access keys at all or use the weak PBKDF2.
+
+.SH SEE ALSO
+
+age(1), age-keygen(1)
+
+	")
+	exit
+fi
+
+>&2 echo 'Unknown command. See ./agepad -h or ./agepad man for manpage'
+exit 1
+
